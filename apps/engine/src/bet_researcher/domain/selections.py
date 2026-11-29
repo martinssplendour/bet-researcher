@@ -1,7 +1,8 @@
-"""Bet selections the method can price, and how each is settled from a final score.
+"""Goal-based selections the method can price, and how each is settled from a score.
 
-Lines are half-goals (2.5, -1.5) so no bet can end void, which keeps every selection a
-clean win-or-lose question over the scoreline table.
+The period selects which score is supplied: full match, first half or second half. Lines are
+half-goals (2.5, -1.5) so no selection can end void, which keeps every calculation a clean
+win-or-lose question over a scoreline table.
 """
 
 import math
@@ -34,6 +35,14 @@ class Market(StrEnum):
     CORRECT_SCORE = "correct_score"
 
 
+class MatchPeriod(StrEnum):
+    """Part of the match a goal-based selection applies to."""
+
+    FULL_TIME = "full_time"
+    FIRST_HALF = "first_half"
+    SECOND_HALF = "second_half"
+
+
 GOAL_LINE_MARKETS = frozenset(
     {
         Market.TOTAL_OVER,
@@ -50,11 +59,12 @@ LINE_MARKETS = GOAL_LINE_MARKETS | HANDICAP_MARKETS
 
 @dataclass(frozen=True, slots=True)
 class Selection:
-    """One pick: a market, plus a line or a score where the market needs one."""
+    """One structured pick, including the period and any required line or score."""
 
     market: Market
     line: float | None = None
     score: tuple[int, int] | None = None
+    period: MatchPeriod = MatchPeriod.FULL_TIME
 
     def __post_init__(self) -> None:
         self._validate_line()
@@ -121,3 +131,37 @@ class Selection:
             return
         if self.score is None or min(self.score) < 0:
             raise DomainError("A correct score needs two goal counts of zero or more.")
+
+
+def describe_selection(selection: Selection) -> str:
+    """Stable plain-language label for API responses, old sessions and AI prompts."""
+    period = {
+        MatchPeriod.FULL_TIME: "",
+        MatchPeriod.FIRST_HALF: "First half ",
+        MatchPeriod.SECOND_HALF: "Second half ",
+    }[selection.period]
+    label = {
+        Market.HOME_WIN: "home team to win",
+        Market.DRAW: "draw",
+        Market.AWAY_WIN: "away team to win",
+        Market.HOME_OR_DRAW: "home team or draw",
+        Market.AWAY_OR_DRAW: "away team or draw",
+        Market.HOME_OR_AWAY: "either team to win",
+        Market.TOTAL_OVER: "total goals over",
+        Market.TOTAL_UNDER: "total goals under",
+        Market.BOTH_SCORE_YES: "both teams to score",
+        Market.BOTH_SCORE_NO: "both teams not to score",
+        Market.HOME_OVER: "home team goals over",
+        Market.HOME_UNDER: "home team goals under",
+        Market.AWAY_OVER: "away team goals over",
+        Market.AWAY_UNDER: "away team goals under",
+        Market.HOME_HANDICAP: "home team handicap",
+        Market.AWAY_HANDICAP: "away team handicap",
+        Market.CORRECT_SCORE: "correct score",
+    }[selection.market]
+    suffix = ""
+    if selection.score is not None:
+        suffix = f" {selection.score[0]}-{selection.score[1]}"
+    elif selection.line is not None:
+        suffix = f" {selection.line:g}"
+    return f"{period}{label}{suffix}".strip().capitalize()

@@ -1,8 +1,16 @@
-# Bet Researcher: Match Analysis Method
+# Odds Foresight: Match Analysis Method
 
-How the app estimates each team's goals in a match, then turns that into the chance each prediction wins, and the chance the whole ticket wins. Every match goes through the same steps, in the same order.
+How the app estimates each team's goals in a match, translates an optional structured or natural-language goal market, and calculates its probability and fair odds from the same forecast. Every match goes through the same steps, in the same order.
 
-**Status:** v1.1, 26 Nov 2026. Numbers marked *(tunable)* are starting values, to be adjusted once we have a track record.
+**Status:** v1.2, 28 Nov 2026. Numbers marked *(tunable)* are starting values, to be adjusted once we have a track record.
+
+**Connected implementation status (28 Nov 2026):** The production path currently implements ticket
+text/image reading, editable structured input, fixture resolution, weighted goal-history windows,
+league averages, team ratings, standings, team season summaries, official injuries, grounded recent
+news, bounded Gemini adjustments, Poisson scorelines, player evidence, batched historical goal-event
+timelines, natural-language market resolution, deterministic probabilities and fair odds, and
+temporary reports. Confirmed lineups, fatigue, automatic bookmaker-odds ingestion and backtesting
+remain method roadmap and are not current forecast inputs.
 
 ---
 
@@ -10,10 +18,10 @@ How the app estimates each team's goals in a match, then turns that into the cha
 
 | | Does |
 |---|---|
-| **Code** | Collects the data, does every calculation, builds a one-page fact sheet, and checks Gemini's output |
-| **Gemini** | Searches the web for news about the match and both teams, turns that news into player statuses, weighs the fact sheet into a capped adjustment for each team, and explains its thinking to the user |
+| **Code** | Collects the data, does every probability and odds calculation, builds a one-page fact sheet, and checks Gemini's output |
+| **Gemini** | Translates natural market wording, searches for team news, turns news into player statuses, proposes a capped expected-goals adjustment, and writes evidence-bound explanations |
 
-**Principle:** Gemini never receives raw data. It gets a one-page fact sheet plus the news it found. It never invents the core numbers: it adjusts them within limits and must give a reason for every adjustment.
+**Principle:** Gemini never sets the probability or fair odds. Natural wording is translated into a fixed market contract, while code calculates from the score tables. For analysis, Gemini receives a one-page fact sheet plus checked news rather than raw provider responses; every adjustment is capped and must cite a reason.
 
 ## Overview
 
@@ -27,12 +35,12 @@ F. Schedule and motivation
 G. Team news                      official list + Gemini news scout (web search)
 H. Fact sheet and flags
 I. Gemini analyst                 → final expected goals for each team
-J. Predictions                    scoreline table → chance each prediction wins
-K. Ticket                         chance the whole ticket wins
+J. Predictions                    wording → fixed market → code-calculated chance
+K. Result                         probability, fair odds and plain explanation
 L. Updates and track record
 ```
 
-Sections A–H, J and K are all code (deterministic). Gemini appears only in G (news scout) and I (analyst).
+Sections A–H are deterministic. Gemini appears in G (news scout), I (goals analyst) and J only as a market-language translator. Its outputs are validated before code uses them.
 
 ---
 
@@ -40,17 +48,31 @@ Sections A–H, J and K are all code (deterministic). Gemini appears only in G (
 
 Source: API-Football.
 
-1. **Match details:** competition, season, home and away team, kickoff time. `/fixtures`
-2. **Team matches:** each team's matches this season and last season, in all competitions. For each match: goals for and against, home or away, date, opponent, competition. `/fixtures` (by team and season)
+1. **Match details:** the user supplies home and away teams; the resolver retrieves the next
+   scheduled meeting and its canonical competition, season and kickoff. A user-entered date is an
+   optional hint, not a requirement. `/teams`, `/fixtures`
+2. **Team matches:** each team's matches this season and last season, in all competitions. For each match: goals for and against, home or away, date, opponent and competition. Recent completed fixtures also supply goal events with elapsed and added time; up to 20 fixture IDs share one cached request. `/fixtures` (by team, season or batched IDs)
 3. **League matches:** every match in the league this season and last season, used for league averages. `/fixtures` (by league)
 4. **League table:** position, points, games left. `/standings`
-5. **Player stats:** goals, assists, minutes, starts, average match rating, penalties, cards. Current season, plus last season for players with little data this season. A new signing's numbers from their old club count. `/players`
-6. **Lineups and player match ratings** for the matches used in the analysis. `/fixtures/lineups`, `/fixtures/players`
+5. **Player stats:** the connected forecast pulls goals, assists, minutes, appearances and starts
+   from each team's main current-season competition. This avoids treating a short cup run as the
+   player's whole season. Last-season carry-over, previous-club records, ratings, penalties and
+   cards remain planned. `/players`
+6. **Recent player match performances:** up to six recent matches per team are checked for who
+   played, who started, goals scored and the team's result. The sample is deduplicated when both
+   teams share a fixture and completed responses are cached for long-term reuse. Expected and
+   confirmed lineup work remains planned. `/fixtures/players`
 7. **Injuries and suspensions** for this match. `/injuries`
 8. **Head-to-head:** the last 5–10 meetings. `/fixtures/headtohead`
-9. **Bookmaker odds:** for comparison only, never used as an input. `/odds`
+9. **Bookmaker odds:** the connected goals pipeline does not fetch provider odds. Optional decimal
+   odds entered by the user never affect the model probability. After code calculates a supported
+   market's fair odds, it may compare that fair price with the user's offered price. Unsupported
+   markets never receive a manufactured probability or price.
 
-Finished matches never change, so their data is fetched once and stored. That keeps us within the free plan's 100 requests a day.
+Provider responses use a persistent TTL cache, and completed fixture summaries are upserted for
+durable reuse. The current match path still obtains history through the provider-response cache
+before upserting those summaries. This avoids duplicate calls during the cache window while keeping
+current-season data fresh.
 
 ---
 
@@ -106,9 +128,19 @@ How to read the ratings: an attack above 1.0 scores more than the league average
 
 ## E. Players and availability (code)
 
-23. **Starter rate:** games started ÷ games available, over the window. A first-choice player starts 70%+ of the games they're available for. Record each player's position.
-24. **Player output:** goals + assists per 90 minutes, share of team goals, and average match rating. Use this season; if a player has fewer than 450 minutes, add last season. The rating covers defenders, midfielders and keepers, who rarely score.
-25. **With/without split:** the team's goals scored and conceded per game with the player starting and without them, plus how many games each figure is based on. This uses this season and last season, not just the window, because absences are rare. Fewer than 4 games without the player means low confidence.
+The connected forecast implements the evidence layer of steps 23–26: current-season player output,
+goal share, starts, official availability, and a bounded recent participation sample. Gemini may
+use those checked facts, but code still applies no guessed player multiplier. The remaining lineup,
+fatigue, suspension-risk and replacement calculations are planned.
+
+23. **Starter evidence:** current-season appearances, starts, minutes and position identify regular
+    starters. A more complete games-available starter rate remains planned.
+24. **Player output:** current-season goals, assists and share of team goals are connected. Per-90,
+    ratings, last-season blending and previous-club records remain planned.
+25. **Recent played/missed pattern:** over up to six checked matches, record appearances, starts,
+    player goals, the team's W/D/L record and team goals per game when the player played. A missed
+    sample of one match is explicitly too small; fewer than three matches on either side is only a
+    weak clue and cannot justify a large change by itself. This is association, not proof of cause.
 26. **Out or doubtful:** from the official injury list.
 27. **Suspension risk:** red cards, and yellow cards against the league's ban threshold. Thresholds differ by league, so they're stored per league.
 28. **Returning player:** missed the last 3+ games and is no longer on the injury list, so probably short of match fitness.
@@ -126,6 +158,8 @@ How to read the ratings: an attack above 1.0 scores more than the league average
 
 ## F. Schedule and motivation (code)
 
+Steps 35–36 are roadmap inputs and are not yet calculated by the connected forecast.
+
 35. **Rotation risk:** whether the next match is within 4 days, and how important it is. Importance ranking *(tunable)*: European knockout or final > title or relegation decider > European group or league phase > league > early domestic cup rounds. Also record how many lineup changes this coach usually makes before such games, from this season's and last season's lineups.
 36. **Motivation:** the points gap to the title, European places and relegation, compared with the points still available. Code sets flags such as "title race", "relegation fight", "already safe" and "nothing to play for".
 
@@ -142,7 +176,7 @@ How to read the ratings: an attack above 1.0 scores more than the league average
     - every source link must appear in the search results Google returned, so no made-up links get through
     - findings older than 7 days are dropped
     - news that contradicts the official list is flagged as "things people might miss", never applied silently
-    - all findings are saved with the analysis
+    - all findings are kept inside the temporary report only; they are never written to PostgreSQL
 40. **Display requirement:** Google's terms for search grounding require the app to show "Google Search suggestions" next to results that used search. Check the current terms before launch.
 
 ---
@@ -188,7 +222,9 @@ NEWS       [club site, Thu] "Kane will miss the next two weeks with a hamstring 
 
 ## I. Gemini analyst → final expected goals
 
-43. **A second Gemini call, without search.** Input: the fact sheet plus the checked news findings. The user watches its thinking live (Gemini's thought summaries). Output, in a fixed format, for each team:
+43. **A second Gemini call, without search.** Input: the fact sheet plus the checked news findings.
+    The analyst uses low thinking and returns fixed-schema output. The connected UI streams workflow
+    progress, not model thought summaries. Output, in a fixed format, for each team:
     - a multiplier for that team's expected goals, starting from the suggested adjustment (step 34)
     - a breakdown of that multiplier by factor: players, lineup, news, schedule and motivation, form. The parts must add up to the multiplier, and each becomes one row of "How we reached this forecast"
     - its reasons, each linked to a fact or news finding and written in plain language (see "How results are explained to users")
@@ -199,39 +235,56 @@ The scout and the analyst are separate calls so that each output can be checked 
 
 ---
 
-## J. Predictions (code)
+## J. Predictions (language by Gemini, pricing by code)
 
-45. **Scoreline table.** Use the Poisson distribution to work out the chance of each team scoring 0, 1, 2 … 10 goals, then the chance of every scoreline (0-0, 1-0, 2-1 …).
-46. **Chance a prediction wins** = the sum of every scoreline where it wins. This covers home/draw/away, double chance, over/under goals, both teams to score, team goals, handicaps and correct score.
-47. **Several predictions on the same match** are worked out together from the same table, never multiplied. They're linked: a Bayern win usually comes with goals.
-48. **Fair odds** = 1 ÷ chance. If the bookmaker's odds are higher than the fair odds, the bet is good value. If they're lower, it's poor value.
-49. **Verdict label** *(tunable)*. It is shown together with Gemini's confidence (step 43) and the value check (step 48).
-
-| Chance | Label |
-|---|---|
-| 70% or more | Strong |
-| 55–69% | Likely |
-| 40–54% | Risky |
-| Under 40% | Unlikely |
+45. **Use the restored market controls or write naturally.** Predictions are optional. The fixed
+    goal-market contract covers home/draw/away, double chance, either team to win, match and team
+    goal over/under, both teams to score, half-goal handicaps and correct score. Each can apply to
+    the full match, first half or second half.
+46. **Translate only when needed.** A structured UI or ticket-reader pick goes straight to the
+    calculation. For natural text, a small Gemini call returns the market, period, line or score.
+    It is explicitly forbidden from returning a probability, fair odds or verdict. If the entire
+    wording cannot be represented exactly, no part is silently dropped and the pick stays unpriced.
+47. **Split the goal forecast by period.** Code derives first-half scoring and conceding shares from
+    complete goal-event timelines in the selected history windows. The shares are pulled toward a
+    45% first-half prior when the sample is small. Incomplete timelines are excluded; if no reliable
+    timeline is available, the 45% fallback is used. First- and second-half expected goals always
+    add back to the full-match forecast.
+48. **Calculate the chance and fair odds.** Code builds separate Poisson score tables for the full
+    match and both halves, settles the structured condition on the relevant table, and reports
+    `fair odds = 1 / probability`. A plain strong/likely/risky/unlikely label is derived from that
+    probability. The AI explanation may cite checked form, players, injuries and news but cannot
+    change the calculated result.
+49. **Keep related conditions coherent.** Several supported selections on one match are settled
+    together on the same simulated first and second halves, so linked chances are not multiplied as
+    if they were independent. Optional bookmaker odds are compared only after calculation. The app
+    does not recommend a stake and does not multiply separate matches into a ticket price.
 
 ---
 
-## K. The whole ticket (code)
+## K. The result
 
-50. **Ticket chance** = the chances of predictions on different matches multiplied together. Predictions on the same match are combined first, as in step 47.
-51. **Show the user:**
-    - the weakest prediction
-    - the ticket's fair odds compared with the bookmaker's
-    - how much the ticket's chance improves if each prediction is removed
+50. **Show each match independently:** expected goals, the combined match explanation, likely
+    scores, and each supported prediction's model chance and fair odds. Deeper evidence remains in
+    “How we reached this forecast.”
+51. **Do not calculate a cross-match ticket chance.** Matches can be related in ways this model does
+    not represent reliably, so Odds Foresight prices supported conditions within one match only.
 
 ---
 
 ## L. Updates and track record
 
-52. **Re-run the analysis** when confirmed lineups arrive, when important news lands, and once a day.
-53. **Alert users** who have that match on a ticket whenever its verdict changes.
-54. **Save every analysis:** the fact sheet, news findings, Gemini's multipliers and reasons, final numbers, chances, the model version and calculation time, and later the actual result.
-55. **Check accuracy regularly.** Do our "60%" predictions win about 60% of the time? Are we closer to the results than the bookmaker? Adjust the *(tunable)* numbers based on the answers.
+52. **Keep the report temporarily.** The server holds jobs in process memory and the browser mirrors
+    them in `sessionStorage`. Refresh deletes and replaces the previous job. An undated job has a
+    24-hour provisional expiry only until API-Football resolves its canonical kickoff.
+53. **Remove the report and ticket after the match.** Reports expire at kickoff plus a nominal
+    three-hour match duration and are then purged. User research, individual predictions and ticket
+    verdicts are not stored in PostgreSQL.
+54. **Keep only reusable football facts:** completed fixtures, goal-event timelines, historical
+    lineups, player statistics and other evidence needed to analyse future matches.
+55. **Check accuracy through reproducible offline backtests.** Do our "60%" predictions win about
+    60% of the time? Are we closer to the results than the bookmaker? Store aggregate evaluation
+    metrics if needed, never users' individual research.
 
 ---
 
@@ -272,16 +325,15 @@ I. Gemini analyst
    Confidence: medium
 
 J. Predictions
-   Bayern win               65%    fair odds 1.54
-   Draw                     20%
-   Opponent win             15%
-   Over 2.5 goals           58%
-   Both teams score         52%
-   Bayern win + over 2.5    44%    (not 65% × 58% = 38%; they're linked)
+   Bayern win
+   Model chance 67% · fair odds 1.49 · likely
+   Bayern's recent home scoring and the opponent's defensive record support the pick,
+   although the missing attackers make a comfortable win less certain.
 
-K. Ticket
-   Bayern win 65% × Game 2 over 1.5 goals 80% × Game 3 home win 70% = 36%
-   Weakest prediction: Bayern win
+   First half over 0.5 goals
+   Model chance 74% · fair odds 1.35 · strong
+   Recent goal times place roughly 45% of the expected scoring in the first half. The displayed
+   reason still explains the teams' scoring form and important absences; it does not choose 74%.
 ```
 
 ---
@@ -293,6 +345,10 @@ K. Ticket
 - **Champions League and other cross-league games:** the teams' ratings come from different leagues, so they need a league-strength adjustment (for example using ClubElo). Not in v1.
 - **xG instead of goals** in steps 13–14 would give steadier ratings. Later.
 - **Posts on X (Twitter)** are often where team news breaks first, and they're poorly covered by web search. Later.
-- **Corners and cards** need their own models. This method covers goal-based predictions only.
+- **Corners, cards, shots and player-event picks** are not goal-score conditions and therefore stay
+  unpriced. They need dedicated historical feeds and probability models before they can be added.
+- **Goal timing samples can be thin.** First- and second-half prices fall back toward the 45% prior
+  when complete event timelines are sparse; the report exposes the evidence limits.
 - **Draws:** the Poisson method slightly under-predicts low-scoring draws (0-0, 1-1). A standard correction (Dixon-Coles) can be added later.
-- **These are chances, not certainties.** A 70% prediction still loses 3 times in 10.
+- **Model chances are estimates, not certainties.** Fair odds are the model's break-even price before
+  bookmaker margin; they are not a reason to stake money.

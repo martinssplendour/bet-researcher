@@ -4,8 +4,17 @@ version = "0.1.0"
 description = "Bet Researcher analysis engine: match data, team ratings, Poisson scorelines and ticket verdicts."
 requires-python = ">=3.12"
 dependencies = [
+    "alembic>=1.14,<2",
+    "asyncpg>=0.30,<1",
+    "fastapi>=0.115,<1",
+    "google-genai>=1.50",
+    "httpx>=0.28",
+    "httpx2>=2.16,<3",
     "pydantic>=2.9",
     "pydantic-settings>=2.6",
+    "python-dotenv>=1.0,<2",
+    "sqlalchemy[asyncio]>=2.0,<3",
+    "uvicorn[standard]>=0.32,<1",
 ]
 
 [dependency-groups]
@@ -13,6 +22,7 @@ dev = [
     "bandit>=1.8",
     "mypy>=1.13",
     "pytest>=8.3",
+    "pytest-asyncio>=0.24",
     "pytest-cov>=6.0",
     "ruff>=0.8",
 ]
@@ -27,6 +37,7 @@ packages = ["src/bet_researcher"]
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "function"
 addopts = [
     "--import-mode=importlib",
     "--strict-markers",
@@ -48,6 +59,8 @@ src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "S", "C4", "PT", "DTZ"]
+# The fact sheet and Gemini use typographic signs on purpose (see docs/method.md).
+allowed-confusables = ["×", "−", "ı"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]
